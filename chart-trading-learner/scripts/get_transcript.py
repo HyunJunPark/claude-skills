@@ -3,9 +3,10 @@
 YouTube 영상의 자막/트랜스크립트를 추출하는 스크립트.
 
 추출 순서:
-  1. youtube-transcript-api (기존 자막)
-  2. yt-dlp 자막 파일 다운로드
-  3. yt-dlp 오디오 다운로드 → Gemini API 전사 (자막 없을 때)
+  1. yt-dlp 자막 파일 다운로드 (브라우저 우회 + 업데이트 빠름)
+  2. youtube-transcript-api (단순·빠름, 일반 상황에서 안정적)
+  3. defuddle CLI (InnerTube API 방식, IP 차단 우회 가능)
+  4. yt-dlp 오디오 다운로드 → Gemini API 전사 (자막 없을 때)
 
 Usage: python get_transcript.py <youtube_url>
 환경변수: GEMINI_API_KEY 또는 GOOGLE_API_KEY
@@ -156,6 +157,38 @@ def download_audio(url, tmpdir):
     return None, "Audio file not found after download"
 
 
+def get_transcript_via_defuddle(url):
+    """defuddle CLI를 사용하여 YouTube 자막 추출 (InnerTube API 방식)"""
+    try:
+        result = subprocess.run(
+            ['npx', '--yes', 'defuddle', 'parse', url, '--json'],
+            capture_output=True, text=True, timeout=60
+        )
+        if result.returncode != 0 or not result.stdout.strip():
+            return None, f"defuddle failed: {result.stderr[:200]}"
+
+        data = json.loads(result.stdout)
+        content = data.get('content', '').strip()
+        if not content:
+            return None, "defuddle returned empty content"
+
+        # HTML 태그 제거 후 텍스트만 추출
+        text = re.sub(r'<[^>]+>', ' ', content)
+        text = re.sub(r'\s+', ' ', text).strip()
+        if text:
+            return text, None
+
+        return None, "defuddle content was empty after parsing"
+    except json.JSONDecodeError as e:
+        return None, f"defuddle JSON parse error: {e}"
+    except FileNotFoundError:
+        return None, "npx not found. Node.js가 설치되어 있어야 합니다"
+    except subprocess.TimeoutExpired:
+        return None, "defuddle timeout"
+    except Exception as e:
+        return None, f"defuddle error: {e}"
+
+
 def get_transcript_via_gemini(url):
     """오디오 다운로드 후 Gemini API로 전사"""
     api_key = os.environ.get('GEMINI_API_KEY') or os.environ.get('GOOGLE_API_KEY')
@@ -204,7 +237,24 @@ def get_transcript_via_gemini(url):
 
         # 전사 요청
         try:
-            model = genai.GenerativeModel('gemini-1.5-flash')
+            gemini_models = [
+                'gemini-2.5-flash',
+                'gemini-2.5-flash-lite',
+                'gemini-3-flash-preview',
+                'gemini-1.5-flash-latest',
+                'gemini-1.5-pro-latest',
+            ]
+            model = None
+            last_err = None
+            for model_name in gemini_models:
+                try:
+                    model = genai.GenerativeModel(model_name)
+                    break
+                except Exception as e:
+                    last_err = e
+                    continue
+            if model is None:
+                return None, f"Gemini 모델 초기화 실패: {last_err}"
             response = model.generate_content([
                 uploaded,
                 (
@@ -240,18 +290,24 @@ if __name__ == '__main__':
     # 영상 정보 먼저 가져오기
     info = get_video_info(url)
 
-    # 1단계: youtube-transcript-api (기존 자막)
-    transcript, error = get_transcript_via_api(url)
+    # 1단계: yt-dlp 자막 파일 (브라우저 우회 + 업데이트 빠름)
+    transcript, error = get_transcript_via_ytdlp_sub(url)
     if transcript:
-        method_used = 'youtube-transcript-api'
+        method_used = 'yt-dlp-subtitle'
 
-    # 2단계: yt-dlp 자막 파일
+    # 2단계: youtube-transcript-api (단순·빠름)
     if not transcript:
-        transcript, error = get_transcript_via_ytdlp_sub(url)
+        transcript, error = get_transcript_via_api(url)
         if transcript:
-            method_used = 'yt-dlp-subtitle'
+            method_used = 'youtube-transcript-api'
 
-    # 3단계: Gemini API 오디오 전사
+    # 3단계: defuddle CLI (InnerTube API 방식)
+    if not transcript:
+        transcript, error = get_transcript_via_defuddle(url)
+        if transcript:
+            method_used = 'defuddle'
+
+    # 4단계: Gemini API 오디오 전사
     if not transcript:
         transcript, error = get_transcript_via_gemini(url)
         if transcript:
